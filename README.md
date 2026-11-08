@@ -80,10 +80,6 @@ cp .env.example .env  # 编辑配置
 docker compose up -d
 ```
 
-## 自动构建（GitHub Actions）
-
-推送到 `main` 或打 `v*` 标签即自动构建并推送镜像到 GHCR 与 Docker Hub。Docker Hub 推送需在仓库 **Settings → Secrets and variables → Actions** 配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`（Docker Hub → Account Settings → Security → Access Token 生成）。
-
 ## 本地调试
 
 ```bash

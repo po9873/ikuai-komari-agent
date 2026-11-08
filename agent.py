@@ -235,12 +235,32 @@ class TrafficReset:
         if MONTH_ROTATE <= 0:
             return up, down
         key = _last_reset_date(datetime.now(), MONTH_ROTATE).strftime("%Y-%m-%d")
+        up = int(up); down = int(down)
+        base_up = int(self.state.get("base_up") or 0)
+        base_down = int(self.state.get("base_down") or 0)
+        acc_up = int(self.state.get("acc_up") or 0)
+        acc_down = int(self.state.get("acc_down") or 0)
+        last_up = int(self.state.get("last_up") or 0)
+        last_down = int(self.state.get("last_down") or 0)
+        # 月边界切换：结算上月并清零重开（保留“每月清零”）
         if self.state.get("key") != key:
-            log("traffic month rotate: %s (baseline from current counters)" % key)
-            self.state = {"key": key, "base_up": up, "base_down": down}
-        m_up = max(0, up - int(self.state.get("base_up") or 0))
-        m_down = max(0, down - int(self.state.get("base_down") or 0))
-        self.state["last_up"], self.state["last_down"] = m_up, m_down
+            self.state = {"key": key, "base_up": up, "base_down": down,
+                          "acc_up": 0, "acc_down": 0, "last_up": up, "last_down": down}
+            self._save()
+            return 0, 0
+        # 路由器重启导致计数回退：把上一段已累计的部分锁进 acc，再重基线到当前，
+        # 当月流量不丢、自动拼接（不再钉死成 0）
+        if up < base_up or down < base_down:
+            if up < base_up:
+                acc_up += max(0, last_up - base_up)
+            if down < base_down:
+                acc_down += max(0, last_down - base_down)
+            base_up, base_down = up, down
+        self.state["base_up"], self.state["base_down"] = base_up, base_down
+        self.state["acc_up"], self.state["acc_down"] = acc_up, acc_down
+        self.state["last_up"], self.state["last_down"] = up, down
+        m_up = (up - base_up) + acc_up
+        m_down = (down - base_down) + acc_down
         self._save()
         return m_up, m_down
 
