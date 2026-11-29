@@ -38,7 +38,7 @@ IKUAI_PASSWORD = os.environ.get("IKUAI_PASSWORD", "")
 IKUAI_VERIFY_SSL = os.environ.get("IKUAI_VERIFY_SSL", "false").lower() in ("1", "true", "yes", "on")
 IKUAI_TIMEOUT = int(os.environ.get("IKUAI_TIMEOUT", "10"))
 
-AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.2")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
+AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.3")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
 
 KOMARI_ENDPOINT = os.environ.get("KOMARI_ENDPOINT", "").rstrip("/")
 KOMARI_TOKEN = os.environ.get("KOMARI_TOKEN", "")
@@ -344,7 +344,9 @@ def find_key(obj, name):
 
 
 def send_basic_info_token(si):
-    cores = len(si.get("cpu") or []) or 1
+    # 爱快 4.0.x 的 /monitoring/system 里 cpu 字段比真实核数多报一项（4 核返回 5 项），
+    # 而 freq 字段每项对应一个真实核心（4 核返回 4 项），优先用 freq 才准确。
+    cores = len(si.get("freq") or []) or len(si.get("cpu") or []) or 1
     HW["cores"] = cores
     HW["mem_total"] = int((si.get("memory") or {}).get("total") or 0) * 1024
     pub = fetch_public_ip()
