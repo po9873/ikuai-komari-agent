@@ -23,6 +23,7 @@ import re
 import socket
 import ssl
 import struct
+import threading
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -40,7 +41,7 @@ IKUAI_PASSWORD = os.environ.get("IKUAI_PASSWORD", "")
 IKUAI_VERIFY_SSL = os.environ.get("IKUAI_VERIFY_SSL", "false").lower() in ("1", "true", "yes", "on")
 IKUAI_TIMEOUT = int(os.environ.get("IKUAI_TIMEOUT", "10"))
 
-AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.6")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
+AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.7")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
 
 KOMARI_ENDPOINT = os.environ.get("KOMARI_ENDPOINT", "").rstrip("/")
 KOMARI_TOKEN = os.environ.get("KOMARI_TOKEN", "")
@@ -317,12 +318,12 @@ def fetch_public_ipv6(timeout=5):
 # Komari v2 客户端（JSON-RPC over HTTP）
 # ---------------------------------------------------------------------------
 
-def komari_rpc(method, params, rid, quiet=False):
+def komari_rpc(method, params, rid, quiet=False, timeout=30):
     if not KOMARI_ENDPOINT or not KOMARI_TOKEN:
         raise RuntimeError("KOMARI_ENDPOINT / KOMARI_TOKEN not configured")
     url = KOMARI_ENDPOINT + "/api/clients/v2/rpc?token=" + quote(KOMARI_TOKEN, safe="")
     try:
-        r = http_json(url, {"jsonrpc": "2.0", "method": method, "params": params, "id": rid}, timeout=30)
+        r = http_json(url, {"jsonrpc": "2.0", "method": method, "params": params, "id": rid}, timeout=timeout)
         if r.get("error"):
             log("komari rpc %s error: %s" % (method, r["error"]))
         return r
@@ -368,6 +369,22 @@ def icmp_ping(target, timeout=3):
     except Exception:
         return -1
     return -1
+
+def event_worker():
+    # 常驻长轮询，及时接住有效期仅数秒的探测事件，避免漏采导致曲线断档
+    seq = 0
+    while True:
+        seq += 1
+        try:
+            r = komari_rpc('agent.pull',
+                           {'capabilities': ['ping'], 'ack_event_ids': ACK_EVENT_IDS[:]},
+                           'pull-%d' % seq, quiet=True, timeout=28)
+            if r and isinstance(r.get('result'), dict):
+                handle_events(r['result'].get('events'))
+        except Exception:
+            pass
+        time.sleep(0.5)
+
 
 def do_ping(ptype, target):
     if not target:
@@ -663,6 +680,7 @@ def main():
                 log("login error: %s, retry in 10s" % e)
                 time.sleep(10)
 
+    threading.Thread(target=event_worker, daemon=True).start()
     last_basic = 0.0
     n = 0
     while True:
@@ -675,11 +693,6 @@ def main():
             r = komari_rpc("agent.report", {"report": report, "ack_event_ids": ACK_EVENT_IDS[:]}, "r-%d" % n)
             if r and isinstance(r.get("result"), dict):
                 handle_events(r["result"].get("events"))
-            if n % 5 == 1:
-                pr = komari_rpc("agent.pull", {"capabilities": ["ping"], "ack_event_ids": ACK_EVENT_IDS[:]},
-                                "p-%d" % n, quiet=True)
-                if pr and isinstance(pr.get("result"), dict):
-                    handle_events(pr["result"].get("events"))
         except IkuaiLoginLocked as e:
             log("iKuai account locked, retry in %ss: %s" % (LOCK_BACKOFF, e))
             time.sleep(LOCK_BACKOFF)
