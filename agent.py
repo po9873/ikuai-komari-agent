@@ -40,7 +40,7 @@ IKUAI_PASSWORD = os.environ.get("IKUAI_PASSWORD", "")
 IKUAI_VERIFY_SSL = os.environ.get("IKUAI_VERIFY_SSL", "false").lower() in ("1", "true", "yes", "on")
 IKUAI_TIMEOUT = int(os.environ.get("IKUAI_TIMEOUT", "10"))
 
-AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.5")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
+AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.6")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
 
 KOMARI_ENDPOINT = os.environ.get("KOMARI_ENDPOINT", "").rstrip("/")
 KOMARI_TOKEN = os.environ.get("KOMARI_TOKEN", "")
@@ -342,24 +342,32 @@ SEEN_EVENT_IDS = set()
 
 def icmp_ping(target, timeout=3):
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+        s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
         s.settimeout(timeout)
         pid = os.getpid() & 0xffff
         seq = int(time.time() * 1000) & 0xffff
-        body = b'komari-ping'
+        body = b'komari-ping12'
+        if (len(body) + 8) % 2:
+            body += b'x'
         head = struct.pack('!BBHHH', 8, 0, 0, pid, seq)
-        chk = sum(struct.unpack('!%dH' % ((len(head) + len(body)) // 2), head + body))
+        buf = head + body
+        chk = sum(struct.unpack('!%dH' % (len(buf) // 2), buf))
         chk = (chk >> 16) + (chk & 0xffff)
         chk += (chk >> 16)
         pkt = struct.pack('!BBHHH', 8, 0, ~chk & 0xffff, pid, seq) + body
         t0 = time.time()
         s.sendto(pkt, (target, 0))
-        s.recvfrom(1024)
+        while time.time() - t0 < timeout:
+            data, _ = s.recvfrom(1024)
+            ihl = (data[0] & 0x0f) * 4
+            icmp = data[ihl:]
+            if len(icmp) >= 8 and icmp[0] == 0 and struct.unpack('!H', icmp[4:6])[0] == pid:
+                s.close()
+                return max(0, int(round((time.time() - t0) * 1000)))
         s.close()
-        return max(0, int(round((time.time() - t0) * 1000)))
     except Exception:
         return -1
-
+    return -1
 
 def do_ping(ptype, target):
     if not target:
