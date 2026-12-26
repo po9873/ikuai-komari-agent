@@ -26,6 +26,7 @@ import struct
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -41,7 +42,7 @@ IKUAI_PASSWORD = os.environ.get("IKUAI_PASSWORD", "")
 IKUAI_VERIFY_SSL = os.environ.get("IKUAI_VERIFY_SSL", "false").lower() in ("1", "true", "yes", "on")
 IKUAI_TIMEOUT = int(os.environ.get("IKUAI_TIMEOUT", "10"))
 
-AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.7")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
+AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.8")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
 
 KOMARI_ENDPOINT = os.environ.get("KOMARI_ENDPOINT", "").rstrip("/")
 KOMARI_TOKEN = os.environ.get("KOMARI_TOKEN", "")
@@ -383,7 +384,10 @@ def event_worker():
                 handle_events(r['result'].get('events'))
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(0.1)
+
+
+PING_POOL = ThreadPoolExecutor(max_workers=16)
 
 
 def do_ping(ptype, target):
@@ -412,6 +416,20 @@ def do_ping(ptype, target):
     return -1
 
 
+def report_ping(p, eid):
+    # 并发执行单个探测，避免串行超时拖住长轮询线程导致下一轮事件过期
+    val = do_ping(p.get('ping_type'), p.get('ping_target'))
+    ts = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+    komari_rpc('agent.pingResult', {
+        'task_id': p.get('ping_task_id'),
+        'ping_type': p.get('ping_type') or 'icmp',
+        'value': val,
+        'finished_at': ts,
+    }, 'pr-%s' % eid, quiet=True)
+    log('pingResult sent: task=%s type=%s value=%sms' % (
+        p.get('ping_task_id'), p.get('ping_type'), val))
+
+
 def handle_events(events):
     global ACK_EVENT_IDS
     for ev in (events or []):
@@ -423,17 +441,7 @@ def handle_events(events):
         if eid:
             SEEN_EVENT_IDS.add(eid)
         if ev.get('method') == 'agent.ping':
-            p = ev.get('params') or {}
-            val = do_ping(p.get('ping_type'), p.get('ping_target'))
-            ts = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-            komari_rpc('agent.pingResult', {
-                'task_id': p.get('ping_task_id'),
-                'ping_type': p.get('ping_type') or 'icmp',
-                'value': val,
-                'finished_at': ts,
-            }, 'pr-%d' % int(time.time() * 1000))
-            log('pingResult sent: task=%s type=%s value=%sms' % (
-                p.get('ping_task_id'), p.get('ping_type'), val))
+            PING_POOL.submit(report_ping, ev.get('params') or {}, eid)
         if eid:
             ACK_EVENT_IDS.append(eid)
     ACK_EVENT_IDS = ACK_EVENT_IDS[-50:]
