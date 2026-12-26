@@ -20,10 +20,12 @@ import hashlib
 import json
 import os
 import re
+import socket
 import ssl
+import struct
 import time
 import traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -38,7 +40,7 @@ IKUAI_PASSWORD = os.environ.get("IKUAI_PASSWORD", "")
 IKUAI_VERIFY_SSL = os.environ.get("IKUAI_VERIFY_SSL", "false").lower() in ("1", "true", "yes", "on")
 IKUAI_TIMEOUT = int(os.environ.get("IKUAI_TIMEOUT", "10"))
 
-AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.4")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
+AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.5")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
 
 KOMARI_ENDPOINT = os.environ.get("KOMARI_ENDPOINT", "").rstrip("/")
 KOMARI_TOKEN = os.environ.get("KOMARI_TOKEN", "")
@@ -315,7 +317,7 @@ def fetch_public_ipv6(timeout=5):
 # Komari v2 客户端（JSON-RPC over HTTP）
 # ---------------------------------------------------------------------------
 
-def komari_rpc(method, params, rid):
+def komari_rpc(method, params, rid, quiet=False):
     if not KOMARI_ENDPOINT or not KOMARI_TOKEN:
         raise RuntimeError("KOMARI_ENDPOINT / KOMARI_TOKEN not configured")
     url = KOMARI_ENDPOINT + "/api/clients/v2/rpc?token=" + quote(KOMARI_TOKEN, safe="")
@@ -325,8 +327,93 @@ def komari_rpc(method, params, rid):
             log("komari rpc %s error: %s" % (method, r["error"]))
         return r
     except Exception as e:
-        log("komari rpc %s failed: %s" % (method, e))
+        if not quiet:
+            log("komari rpc %s failed: %s" % (method, e))
         return None
+
+
+# ---------------------------------------------------------------------------
+# 服务端下发事件：延迟探测（agent.ping / agent.pingResult）
+# ---------------------------------------------------------------------------
+
+ACK_EVENT_IDS = []
+SEEN_EVENT_IDS = set()
+
+
+def icmp_ping(target, timeout=3):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+        s.settimeout(timeout)
+        pid = os.getpid() & 0xffff
+        seq = int(time.time() * 1000) & 0xffff
+        body = b'komari-ping'
+        head = struct.pack('!BBHHH', 8, 0, 0, pid, seq)
+        chk = sum(struct.unpack('!%dH' % ((len(head) + len(body)) // 2), head + body))
+        chk = (chk >> 16) + (chk & 0xffff)
+        chk += (chk >> 16)
+        pkt = struct.pack('!BBHHH', 8, 0, ~chk & 0xffff, pid, seq) + body
+        t0 = time.time()
+        s.sendto(pkt, (target, 0))
+        s.recvfrom(1024)
+        s.close()
+        return max(0, int(round((time.time() - t0) * 1000)))
+    except Exception:
+        return -1
+
+
+def do_ping(ptype, target):
+    if not target:
+        return -1
+    t = (ptype or 'icmp').lower()
+    if t == 'icmp':
+        return icmp_ping(target)
+    if t == 'tcp':
+        host, _, port = target.partition(':')
+        t0 = time.time()
+        try:
+            s = socket.create_connection((host, int(port or 80)), timeout=3)
+            s.close()
+            return max(0, int(round((time.time() - t0) * 1000)))
+        except Exception:
+            return -1
+    if t == 'http':
+        url = target if target.startswith('http') else 'http://' + target
+        t0 = time.time()
+        try:
+            _open(Request(url, headers={'User-Agent': 'ikuai-komari-agent'}), 3)
+            return max(0, int(round((time.time() - t0) * 1000)))
+        except Exception:
+            return -1
+    return -1
+
+
+def handle_events(events):
+    global ACK_EVENT_IDS
+    for ev in (events or []):
+        if not isinstance(ev, dict):
+            continue
+        eid = ev.get('id')
+        if eid and eid in SEEN_EVENT_IDS:
+            continue
+        if eid:
+            SEEN_EVENT_IDS.add(eid)
+        if ev.get('method') == 'agent.ping':
+            p = ev.get('params') or {}
+            val = do_ping(p.get('ping_type'), p.get('ping_target'))
+            ts = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+            komari_rpc('agent.pingResult', {
+                'task_id': p.get('ping_task_id'),
+                'ping_type': p.get('ping_type') or 'icmp',
+                'value': val,
+                'finished_at': ts,
+            }, 'pr-%d' % int(time.time() * 1000))
+            log('pingResult sent: task=%s type=%s value=%sms' % (
+                p.get('ping_task_id'), p.get('ping_type'), val))
+        if eid:
+            ACK_EVENT_IDS.append(eid)
+    ACK_EVENT_IDS = ACK_EVENT_IDS[-50:]
+    if len(SEEN_EVENT_IDS) > 500:
+        SEEN_EVENT_IDS.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -577,7 +664,14 @@ def main():
             if time.time() - last_basic >= BASIC_INTERVAL:
                 send_basic_info()
                 last_basic = time.time()
-            komari_rpc("agent.report", {"report": report, "ack_event_ids": []}, "r-%d" % n)
+            r = komari_rpc("agent.report", {"report": report, "ack_event_ids": ACK_EVENT_IDS[:]}, "r-%d" % n)
+            if r and isinstance(r.get("result"), dict):
+                handle_events(r["result"].get("events"))
+            if n % 5 == 1:
+                pr = komari_rpc("agent.pull", {"capabilities": ["ping"], "ack_event_ids": ACK_EVENT_IDS[:]},
+                                "p-%d" % n, quiet=True)
+                if pr and isinstance(pr.get("result"), dict):
+                    handle_events(pr["result"].get("events"))
         except IkuaiLoginLocked as e:
             log("iKuai account locked, retry in %ss: %s" % (LOCK_BACKOFF, e))
             time.sleep(LOCK_BACKOFF)
