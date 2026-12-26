@@ -38,7 +38,7 @@ IKUAI_PASSWORD = os.environ.get("IKUAI_PASSWORD", "")
 IKUAI_VERIFY_SSL = os.environ.get("IKUAI_VERIFY_SSL", "false").lower() in ("1", "true", "yes", "on")
 IKUAI_TIMEOUT = int(os.environ.get("IKUAI_TIMEOUT", "10"))
 
-AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.3")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
+AGENT_VERSION = os.environ.get("AGENT_VERSION", "1.4")            # 面板「客户端版本」列显示的版本号（纯数字格式，与官方 agent 一致）
 
 KOMARI_ENDPOINT = os.environ.get("KOMARI_ENDPOINT", "").rstrip("/")
 KOMARI_TOKEN = os.environ.get("KOMARI_TOKEN", "")
@@ -125,19 +125,36 @@ class IkuaiTokenClient:
         return ""
 
     def disk_usage(self):
-        """返回 (total_bytes, used_bytes)，由使用率反推总量。"""
-        r = self.get("/monitoring/disk")
-        samples = r.get("disk_space_used") or []
-        if not samples:
-            return 0, 0
-        last = samples[-1]
-        pct = float(last.get("disk_space_use") or 0)
-        used_mb = float(last.get("disk_space_used") or 0)
-        if pct <= 0:
-            return 0, 0
-        total_mb = used_mb * 100.0 / pct
-        return int(total_mb * 1024 * 1024), int(used_mb * 1024 * 1024)
-
+        # 自动从系统磁盘列表识别容量（爱快 4.0 负载监控百分比恒为 0，不能反推）
+        try:
+            r = self.get("/system/disks")
+            total_bytes = 0
+            used_bytes = 0
+            for disk in (r.get("data") or []):
+                try:
+                    total_bytes += int(disk.get("size") or 0)
+                except (TypeError, ValueError):
+                    pass
+                for part in (disk.get("partition") or []):
+                    mo = part.get("mounted") or {}
+                    try:
+                        used_bytes += int(mo.get("mt_used") or 0)
+                    except (TypeError, ValueError):
+                        pass
+            if total_bytes > 0:
+                return total_bytes, min(used_bytes, total_bytes)
+        except Exception:
+            pass
+        try:
+            r = self.get("/monitoring/system")
+            d = (r.get("sysinfo") or {}).get("disk") or {}
+            total_bytes = int(d.get("total_size") or 0) * 1024
+            used_bytes = int(d.get("used_size") or 0) * 1024
+            if total_bytes > 0:
+                return total_bytes, min(used_bytes, total_bytes)
+        except Exception:
+            pass
+        return 0, 0
 
 # ---------------------------------------------------------------------------
 # iKuai 数据源：账号密码模式（iKuai 3.x /Action/login + /Action/call）
